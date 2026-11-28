@@ -619,6 +619,9 @@ pub enum DecisionKind {
     PublicationRetracted,
     /// An emergency denial was recorded without a clock or a signer.
     EmergencyDenied,
+    /// An append-only reconciliation of a pending emergency record. It adds
+    /// a new authenticated record; it never rewrites an existing MAC.
+    Reconciliation,
 }
 
 impl DecisionKind {
@@ -634,6 +637,7 @@ impl DecisionKind {
             Self::PublicationRevoked => "publication_revoked",
             Self::PublicationRetracted => "publication_retracted",
             Self::EmergencyDenied => "emergency_denied",
+            Self::Reconciliation => "reconciliation",
         }
     }
 }
@@ -690,6 +694,9 @@ pub struct AuditRecordV2 {
     pub to: ConnectorState,
     pub kind: DecisionKind,
     pub reason_code: Option<LifecycleReason>,
+    /// Typed denial category. Replay uses this value, never the detail text,
+    /// to reproduce scope revocation exactly.
+    pub denial_category: Option<DenialCategory>,
     pub scope: Option<OperationScope>,
     pub authentication_state: AuthenticationState,
     pub artifact_id: Option<String>,
@@ -697,6 +704,8 @@ pub struct AuditRecordV2 {
     pub publication_receipt_digest: Option<String>,
     pub withdrawal_id: Option<String>,
     pub research_proof_digest: Option<String>,
+    /// Digest of the pending record reconciled by this append-only record.
+    pub reconciled_pending_digest: Option<String>,
 }
 
 /// Artifact lifecycle, deliberately separate from connector closure. A
@@ -1917,7 +1926,49 @@ fn audit_payload_v2(record: &AuditRecordV2) -> Vec<u8> {
         "research_proof_digest",
         record.research_proof_digest.as_deref(),
     );
+    encode_optional(
+        &mut payload,
+        "denial_category",
+        record
+            .denial_category
+            .map(|category| category_as_str(category).to_owned())
+            .as_deref(),
+    );
+    encode_optional(
+        &mut payload,
+        "reconciled_pending_digest",
+        record.reconciled_pending_digest.as_deref(),
+    );
     payload
+}
+
+/// Stable spelling of a denial category inside an authenticated payload.
+fn category_as_str(category: DenialCategory) -> &'static str {
+    match category {
+        DenialCategory::InvalidTransition => "invalid_transition",
+        DenialCategory::LeaseInvalid => "lease_invalid",
+        DenialCategory::LeaseExpired => "lease_expired",
+        DenialCategory::SubjectMismatch => "subject_mismatch",
+        DenialCategory::AuthorityUnavailable => "authority_unavailable",
+        DenialCategory::RightsRevoked => "rights_revoked",
+        DenialCategory::ClockUnavailable => "clock_unavailable",
+        DenialCategory::IdempotencyConflict => "idempotency_conflict",
+        DenialCategory::AuditUnavailable => "audit_unavailable",
+        DenialCategory::RightsNotAdmitted => "rights_not_admitted",
+        DenialCategory::CaptureBeforePreflight => "capture_before_preflight",
+        DenialCategory::LogMismatch => "log_mismatch",
+        DenialCategory::OperationMismatch => "operation_mismatch",
+        DenialCategory::EvidenceInvalid => "evidence_invalid",
+        DenialCategory::ProofUnavailable => "proof_unavailable",
+        DenialCategory::IdentityUnbound => "identity_unbound",
+        DenialCategory::CheckpointMismatch => "checkpoint_mismatch",
+    }
+}
+
+/// Stable digest of a pending record, used by append-only reconciliation.
+/// The pending record's own bytes are never rewritten.
+fn pending_digest(record: &AuditRecordV2) -> String {
+    sha256_hex(&audit_payload_v2(record))
 }
 
 /// Historical version-1 payload. The old length-prefix format is preserved so
@@ -1980,6 +2031,7 @@ struct AuditInput {
     to: ConnectorState,
     kind: DecisionKind,
     reason_code: Option<LifecycleReason>,
+    denial_category: Option<DenialCategory>,
     scope: Option<OperationScope>,
     operation_id: Option<OperationId>,
     lease_digest: Option<String>,
@@ -1988,6 +2040,7 @@ struct AuditInput {
     artifact: Option<ArtifactRecord>,
     withdrawal_id: Option<String>,
     research_proof_digest: Option<String>,
+    reconciled_pending_digest: Option<String>,
     pending: bool,
 }
 
@@ -2179,6 +2232,25 @@ impl ConnectorLifecycle {
         Ok(observation)
     }
 
+    /// Whether the log ends in an unreconciled emergency record. While this
+    /// is true, every authenticated operation fails closed: no record may be
+    /// appended after a pending MAC.
+    fn pending_tail(&self) -> bool {
+        self.log.last().is_some_and(|record| {
+            record.authentication_state == AuthenticationState::PendingAuthentication
+        })
+    }
+
+    fn ensure_no_pending_tail(&self) -> Result<(), LifecycleError> {
+        if self.pending_tail() {
+            return Err(LifecycleError::new(
+                LifecycleReason::IdentityUnbound,
+                "reconcile the pending authentication record before further operations",
+            ));
+        }
+        Ok(())
+    }
+
     /// Session- and operation-scoped idempotency claim key.
     fn claim_key(&self, operation_id: OperationId, lease_digest: &str) -> String {
         format!(
@@ -2206,6 +2278,7 @@ impl ConnectorLifecycle {
         authority: &impl LeaseAuthority,
         verifier: &impl RightsEvidenceVerifier,
     ) -> Result<OperationLease, LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let scope = request.required_scope;
         let phase = self.state;
@@ -2227,6 +2300,7 @@ impl ConnectorLifecycle {
             to: phase,
             kind,
             reason_code,
+            denial_category: outcome.as_ref().err().map(|error| error.category),
             scope: Some(scope),
             operation_id: Some(request.operation_id),
             lease_digest: None,
@@ -2235,6 +2309,7 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id: None,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)?;
@@ -2286,6 +2361,7 @@ impl ConnectorLifecycle {
         source: &impl TrustedTimeSource,
         authority: &impl LeaseAuthority,
     ) -> Result<(), LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let phase = self.state;
         let mut proposed = ProposedState::new();
@@ -2295,6 +2371,7 @@ impl ConnectorLifecycle {
             to: phase,
             kind: DecisionKind::PreflightDenied,
             reason_code: Some(LifecycleReason::RightsNotAdmitted),
+            denial_category: Some(DenialCategory::RightsNotAdmitted),
             scope: Some(scope),
             operation_id: Some(OperationId::for_scope(scope)),
             lease_digest: None,
@@ -2303,6 +2380,7 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id: None,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)
@@ -2357,6 +2435,7 @@ impl ConnectorLifecycle {
             subject: target_subject,
             artifact,
         } = operation_target;
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let from = self.state;
         let artifact = if target == ConnectorState::Publish && artifact.is_none() {
@@ -2418,6 +2497,7 @@ impl ConnectorLifecycle {
                 DecisionKind::Denied
             },
             reason_code: outcome.as_ref().err().map(|error| error.reason),
+            denial_category: outcome.as_ref().err().map(|error| error.category),
             scope,
             operation_id,
             lease_digest: if outcome.is_ok() {
@@ -2434,6 +2514,7 @@ impl ConnectorLifecycle {
             artifact: artifact.clone(),
             withdrawal_id: None,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)?;
@@ -2553,6 +2634,7 @@ impl ConnectorLifecycle {
         authority: &impl LeaseAuthority,
         idempotency: &impl IdempotencyClaim,
     ) -> Result<(), LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let phase = self.state;
         let scope = OperationScope::ResearchUse;
@@ -2592,6 +2674,7 @@ impl ConnectorLifecycle {
                 DecisionKind::Denied
             },
             reason_code: outcome.as_ref().err().map(|error| error.reason),
+            denial_category: outcome.as_ref().err().map(|error| error.category),
             scope: Some(scope),
             operation_id: Some(operation_id),
             lease_digest: if outcome.is_ok() {
@@ -2608,6 +2691,7 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id: None,
             research_proof_digest: proof_digest,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)?;
@@ -2702,6 +2786,7 @@ impl ConnectorLifecycle {
         source: &impl TrustedTimeSource,
         authority: &impl LeaseAuthority,
     ) -> Result<(), LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let from = self.state;
         let outcome =
@@ -2730,6 +2815,7 @@ impl ConnectorLifecycle {
                 DecisionKind::Denied
             },
             reason_code: outcome.as_ref().err().map(|error| error.reason),
+            denial_category: outcome.as_ref().err().map(|error| error.category),
             scope: None,
             operation_id: None,
             lease_digest: None,
@@ -2738,6 +2824,7 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id: None,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)?;
@@ -2787,6 +2874,7 @@ impl ConnectorLifecycle {
         source: &impl TrustedTimeSource,
         authority: &impl LeaseAuthority,
     ) -> Result<(), LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let observation = self.fresh_observation(source)?;
         let from = self.state;
         let outcome = if from == ConnectorState::Publish && self.artifact_active {
@@ -2825,6 +2913,7 @@ impl ConnectorLifecycle {
                 DecisionKind::Denied
             },
             reason_code: outcome.as_ref().err().map(|error| error.reason),
+            denial_category: outcome.as_ref().err().map(|error| error.category),
             scope: None,
             operation_id: None,
             lease_digest: None,
@@ -2833,6 +2922,7 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: false,
         };
         self.commit(input, proposed, authority)?;
@@ -2851,6 +2941,7 @@ impl ConnectorLifecycle {
         scope: OperationScope,
         detail: impl Into<String>,
     ) -> Result<(), LifecycleError> {
+        self.ensure_no_pending_tail()?;
         let from = self.state;
         let mut proposed = ProposedState::new();
         proposed.scope = Some((scope, false));
@@ -2862,6 +2953,7 @@ impl ConnectorLifecycle {
             to: from,
             kind: DecisionKind::EmergencyDenied,
             reason_code: Some(LifecycleReason::RightsNotAdmitted),
+            denial_category: Some(DenialCategory::RightsNotAdmitted),
             scope: Some(scope),
             operation_id: Some(OperationId::for_scope(scope)),
             lease_digest: None,
@@ -2870,48 +2962,74 @@ impl ConnectorLifecycle {
             artifact: None,
             withdrawal_id: None,
             research_proof_digest: None,
+            reconciled_pending_digest: None,
             pending: true,
         };
         let _ = detail;
         self.commit(input, proposed, &UnauthenticatedAuthority)
     }
 
-    /// Reconcile pending emergency records with a fresh trusted observation
-    /// and the audit signer. No record is changed unless every signature and
-    /// chain link succeeds.
+    /// Reconcile a pending emergency record by appending a NEW authenticated
+    /// record that references the pending record's digest. Existing records
+    /// and their MACs are never rewritten: the pending MAC remains the chain
+    /// link, and the reconciliation record is signed over that intact chain.
     ///
     /// # Errors
-    /// Returns `AuditUnavailable` or `ClockUnavailable` without mutation.
+    /// Returns `IdentityUnbound` when there is no unreconciled pending record,
+    /// or `AuditUnavailable`/`ClockUnavailable` when reconciliation cannot be
+    /// signed. No state or record changes on failure.
     pub fn reconcile_pending(
         &mut self,
         source: &impl TrustedTimeSource,
         authority: &impl LeaseAuthority,
     ) -> Result<(), LifecycleError> {
-        let observation = self.fresh_observation(source)?;
-        let mut updates = Vec::new();
-        let mut previous = INITIAL_AUDIT_MAC.to_owned();
-        for (index, record) in self.log.iter().enumerate() {
-            if record.authentication_state == AuthenticationState::Authenticated {
-                previous = record.record_mac.clone();
+        let mut pending = Vec::new();
+        for record in &self.log {
+            if record.authentication_state != AuthenticationState::PendingAuthentication {
                 continue;
             }
-            let mut candidate = record.clone();
-            candidate.observed_at_utc_ns = observation.as_utc_ns();
-            candidate.previous_record_mac = previous.clone();
-            candidate.authentication_state = AuthenticationState::Authenticated;
-            let mut key_id = authority.audit_key_id();
-            candidate.authority_key_id = key_id.clone();
-            let payload = audit_payload_v2(&candidate);
-            let mac = authority.audit_sign(&payload, &mut key_id)?;
-            if key_id != candidate.authority_key_id {
-                return Err(audit_denial("audit signer reported an unexpected key"));
+            let digest = pending_digest(record);
+            let already_reconciled = self
+                .log
+                .iter()
+                .any(|other| other.reconciled_pending_digest.as_deref() == Some(digest.as_str()));
+            if !already_reconciled {
+                pending.push((
+                    record.to,
+                    record.reason_code,
+                    record.denial_category,
+                    record.scope,
+                    record.operation_id,
+                    digest,
+                ));
             }
-            candidate.record_mac = mac;
-            previous = candidate.record_mac.clone();
-            updates.push((index, candidate));
         }
-        for (index, record) in updates {
-            self.log[index] = record;
+        if pending.is_empty() {
+            return Err(LifecycleError::new(
+                LifecycleReason::IdentityUnbound,
+                "there is no pending authentication record to reconcile",
+            ));
+        }
+        let observation = self.fresh_observation(source)?;
+        for (phase, reason_code, denial_category, scope, operation_id, digest) in pending {
+            let input = AuditInput {
+                from: phase,
+                to: phase,
+                kind: DecisionKind::Reconciliation,
+                reason_code,
+                denial_category,
+                scope,
+                operation_id: Some(operation_id),
+                lease_digest: None,
+                rights_evidence_digest: None,
+                observed_at_utc_ns: observation.as_utc_ns(),
+                artifact: None,
+                withdrawal_id: None,
+                research_proof_digest: None,
+                reconciled_pending_digest: Some(digest),
+                pending: false,
+            };
+            self.commit(input, ProposedState::new(), authority)?;
         }
         Ok(())
     }
@@ -2965,6 +3083,7 @@ impl ConnectorLifecycle {
             to: input.to,
             kind: input.kind,
             reason_code: input.reason_code,
+            denial_category: input.denial_category,
             scope: input.scope,
             authentication_state: AuthenticationState::Authenticated,
             artifact_id: input
@@ -2981,6 +3100,7 @@ impl ConnectorLifecycle {
                 .map(|artifact| artifact.publication_receipt_digest.clone()),
             withdrawal_id: input.withdrawal_id.clone(),
             research_proof_digest: input.research_proof_digest.clone(),
+            reconciled_pending_digest: input.reconciled_pending_digest.clone(),
         };
         if input.pending {
             record.authentication_state = AuthenticationState::PendingAuthentication;
@@ -3155,10 +3275,25 @@ impl AuditCheckpoint {
 /// key, an intact MAC chain and authenticated subject/session identity.
 ///
 /// ```compile_fail
-/// use fieldbook::governance::connector_lifecycle::AuditVerification;
+/// use fieldbook::governance::connector_lifecycle::{
+///     AuditVerification, ConnectorState, LeaseSubject, SessionId,
+/// };
+/// // Every field is supplied: the construction fails only because the type is
+/// // opaque, not because a field is missing.
 /// let forged = AuditVerification {
 ///     record_count: 1,
-///     final_state: fieldbook::governance::connector_lifecycle::ConnectorState::Closed,
+///     final_state: ConnectorState::Closed,
+///     subject: LeaseSubject {
+///         source_id: "s".to_owned(),
+///         provider_id: "p".to_owned(),
+///         product_ref: "x".to_owned(),
+///         instrument_ref: "i".to_owned(),
+///     },
+///     session_id: SessionId::from_trusted_boundary("s").unwrap(),
+///     final_sequence: 1,
+///     final_mac: "0".repeat(64),
+///     authority_digest: "0".repeat(64),
+///     checkpoint_revision: None,
 /// };
 /// let _ = forged;
 /// ```
@@ -3357,6 +3492,7 @@ pub fn verify_audit_log_with_checkpoint(
     }
     let mut previous = INITIAL_AUDIT_MAC;
     let mut consumed = 0usize;
+    let mut unreconciled = BTreeSet::new();
     for (index, record) in records.iter().enumerate() {
         if record.audit_schema_version != AUDIT_SCHEMA_VERSION_V2 {
             return Err(LifecycleError::new(
@@ -3368,12 +3504,6 @@ pub fn verify_audit_log_with_checkpoint(
             return Err(LifecycleError::new(
                 LifecycleReason::IdentityUnbound,
                 "audit subject or session changes within one authenticated log",
-            ));
-        }
-        if record.authentication_state != AuthenticationState::Authenticated {
-            return Err(LifecycleError::new(
-                LifecycleReason::IdentityUnbound,
-                "pending authentication record is not yet identity evidence",
             ));
         }
         if record.sequence != u64::try_from(index + 1).unwrap_or(u64::MAX)
@@ -3388,11 +3518,29 @@ pub fn verify_audit_log_with_checkpoint(
                 "audit MAC chain link is broken",
             ));
         }
-        authority.audit_verify(
-            &audit_payload_v2(record),
-            &record.record_mac,
-            &record.authority_key_id,
-        )?;
+        if record.authentication_state == AuthenticationState::PendingAuthentication {
+            if record.record_mac != PENDING_AUTHENTICATION_MAC {
+                return Err(LifecycleError::new(
+                    LifecycleReason::IdentityUnbound,
+                    "pending record carries a fabricated MAC",
+                ));
+            }
+            unreconciled.insert(pending_digest(record));
+        } else {
+            authority.audit_verify(
+                &audit_payload_v2(record),
+                &record.record_mac,
+                &record.authority_key_id,
+            )?;
+            if let Some(digest) = &record.reconciled_pending_digest
+                && !unreconciled.remove(digest)
+            {
+                return Err(LifecycleError::new(
+                    LifecycleReason::IdentityUnbound,
+                    "reconciliation references an unknown pending record",
+                ));
+            }
+        }
         if let Some(digest) = &record.lease_record_digest {
             if !is_authority_digest(digest) {
                 return Err(categorized_rights_denial(
@@ -3403,6 +3551,12 @@ pub fn verify_audit_log_with_checkpoint(
             consumed = consumed.saturating_add(1);
         }
         previous = record.record_mac.as_str();
+    }
+    if !unreconciled.is_empty() {
+        return Err(LifecycleError::new(
+            LifecycleReason::IdentityUnbound,
+            "pending authentication records were not reconciled",
+        ));
     }
     if consumed == 0 {
         return Err(rights_denial(
@@ -3514,6 +3668,7 @@ impl ConnectorLifecycle {
             artifact: None,
             artifact_active: false,
         };
+        let mut pending_digests = BTreeSet::new();
         for (index, record) in records.iter().enumerate() {
             let expected = u64::try_from(index + 1).unwrap_or(u64::MAX);
             if record.sequence != expected
@@ -3521,19 +3676,42 @@ impl ConnectorLifecycle {
             {
                 return Err(Self::mismatch("decision sequence is not consecutive"));
             }
-            if record.audit_schema_version != AUDIT_SCHEMA_VERSION_V2
-                || record.session_id != lifecycle.session_id
-                || !record.subject_matches(&lifecycle.subject)
-                || record.from != lifecycle.state
-                || record.observed_at_utc_ns < lifecycle.last_observation_ns
-            {
-                return Err(Self::mismatch("record is inconsistent with replay"));
+            if record.audit_schema_version != AUDIT_SCHEMA_VERSION_V2 {
+                return Err(Self::mismatch("record has an unsupported audit schema"));
             }
-            lifecycle.last_observation_ns = record.observed_at_utc_ns;
-            if record.authentication_state == AuthenticationState::Authenticated
-                && !is_authority_digest(&record.record_mac)
+            if record.session_id != lifecycle.session_id
+                || !record.subject_matches(&lifecycle.subject)
             {
-                return Err(Self::mismatch("decision has no authority evidence"));
+                return Err(Self::mismatch("record is bound to another identity"));
+            }
+            if record.from != lifecycle.state {
+                return Err(Self::mismatch("record from-state does not match replay"));
+            }
+            if record.authentication_state != AuthenticationState::PendingAuthentication
+                && record.observed_at_utc_ns < lifecycle.last_observation_ns
+            {
+                return Err(Self::mismatch("replayed trusted observation rolled back"));
+            }
+            if record.authentication_state == AuthenticationState::PendingAuthentication {
+                if record.record_mac != PENDING_AUTHENTICATION_MAC {
+                    return Err(Self::mismatch("pending record has a fabricated MAC"));
+                }
+                pending_digests.insert(pending_digest(record));
+            } else {
+                lifecycle.last_observation_ns = record.observed_at_utc_ns;
+                if !is_authority_digest(&record.record_mac) {
+                    return Err(Self::mismatch("decision has no authority evidence"));
+                }
+                if record.kind == DecisionKind::Reconciliation {
+                    let Some(digest) = &record.reconciled_pending_digest else {
+                        return Err(Self::mismatch("reconciliation has no pending digest"));
+                    };
+                    if !pending_digests.remove(digest) {
+                        return Err(Self::mismatch(
+                            "reconciliation references no pending record",
+                        ));
+                    }
+                }
             }
             lifecycle.apply_record_v2(record)?;
             lifecycle.log.push(record.clone());
@@ -3643,29 +3821,58 @@ impl ConnectorLifecycle {
                 if record.lease_record_digest.is_some() {
                     return Err(Self::mismatch("denied decision consumed a lease"));
                 }
+                let category = record
+                    .denial_category
+                    .unwrap_or(DenialCategory::RightsNotAdmitted);
                 if record.to == record.from && record.scope == Some(OperationScope::ResearchUse) {
                     if reason != LifecycleReason::RightsNotAdmitted {
                         return Err(Self::mismatch("research denial has the wrong reason"));
                     }
+                    if category.revokes_scope()
+                        && let Some(scope) = record.scope
+                    {
+                        self.admitted_scopes.remove(&scope);
+                        self.denied_scopes.insert(scope);
+                    }
                     return Ok(());
                 }
-                let Err(error) = decide_transition(
-                    record.from,
-                    record.to,
-                    &self.admitted_scopes,
-                    &self.denied_scopes,
-                ) else {
-                    return Err(Self::mismatch("denied transition is legal"));
-                };
-                if error.reason != reason {
-                    return Err(Self::mismatch("denied reason is not reproducible"));
+                if category.is_lease_only() {
+                    if reason != LifecycleReason::RightsNotAdmitted || record.scope.is_none() {
+                        return Err(Self::mismatch("lease-only denial is not reproducible"));
+                    }
+                } else {
+                    let transition = decide_transition(
+                        record.from,
+                        record.to,
+                        &self.admitted_scopes,
+                        &self.denied_scopes,
+                    );
+                    let reproducible = match transition {
+                        Err(error) => error.reason == reason,
+                        Ok(()) => {
+                            category.revokes_scope() && reason == LifecycleReason::RightsNotAdmitted
+                        }
+                    };
+                    if !reproducible {
+                        return Err(Self::mismatch("denied reason is not reproducible"));
+                    }
                 }
                 if record.scope != required_scope_for_transition(record.from, record.to) {
                     return Err(Self::mismatch("denied scope does not match the phase"));
                 }
-                if let Some(scope) = record.scope {
+                if category.revokes_scope()
+                    && let Some(scope) = record.scope
+                {
                     self.admitted_scopes.remove(&scope);
                     self.denied_scopes.insert(scope);
+                }
+            }
+            DecisionKind::Reconciliation => {
+                if record.reconciled_pending_digest.is_none()
+                    || record.lease_record_digest.is_some()
+                    || record.to != record.from
+                {
+                    return Err(Self::mismatch("reconciliation is not append-only"));
                 }
             }
             DecisionKind::ResearchUsed => {
@@ -4479,6 +4686,25 @@ mod tests {
             mac, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7",
             "RFC 4231 test case 1"
         );
+        let mut jefe_key = [0u8; 32];
+        jefe_key[..20].fill(0x4a);
+        let mac = hmac_sha256_hex(&jefe_key, b"Jefe");
+        assert_eq!(
+            mac, "eb8c438aae59b7cf6641f5409ac22972e0daa37c2fd681842a617d9ec420f04b",
+            "known answer for a repeated-byte key"
+        ); // assertion-context-0-3182
+        let mut ascii_key = [0u8; 32];
+        ascii_key[..3].copy_from_slice(b"key");
+        let mac = hmac_sha256_hex(&ascii_key, b"The quick brown fox jumps over the lazy dog");
+        assert_eq!(
+            mac, "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+            "known answer for an ASCII key"
+        );
+        let mac = hmac_sha256_hex(&[0x01u8; 32], &[0x02u8; 64]);
+        assert_eq!(
+            mac, "70a8e8a8b5241b7e758493553f2921801b11d36f4735d8b5f272a3464b250d9c",
+            "known answer for binary key and data"
+        );
     }
 
     #[test]
@@ -4733,7 +4959,7 @@ mod tests {
             second.state(),
             ConnectorState::Preflight,
             "the target session did not move"
-        );
+        ); // assertion-context-0-3409
     }
 
     #[test]
@@ -5094,11 +5320,15 @@ mod tests {
             .expect("pending records reconcile with a signer and clock");
         let verified = verify_audit_log(machine.log(), None, authority())
             .expect("the reconciled log is authenticated");
+        let counted = verified.record_count();
+        let expected_count = log_len + 2;
         assert_eq!(
-            verified.record_count(),
-            log_len + 1,
-            "the reconciled record is counted"
-        ); // assertion-context-6-3486
+            counted, expected_count,
+            "pending and reconciliation counted"
+        );
+        let replayed =
+            ConnectorLifecycle::replay_state(machine.log()).expect("the reconciled log replays");
+        assert_eq!(replayed, machine, "replay agrees after reconciliation");
     }
 
     #[test]
@@ -5581,7 +5811,7 @@ mod tests {
                 DenialCategory::OperationMismatch | DenialCategory::LeaseExpired
             ),
             "stale leases are typed"
-        );
+        ); // assertion-context-0-4068
         machine
             .advance(
                 ConnectorState::Publish,
@@ -5659,6 +5889,202 @@ mod tests {
         ); // substitution-never-advanced-the-phase
     }
 
+    fn assert_replay_equals(machine: &ConnectorLifecycle) {
+        let replayed =
+            ConnectorLifecycle::replay_state(machine.log()).expect("a staged decision log replays");
+        assert_eq!(&replayed, machine, "replay reproduces the staged machine");
+    }
+
+    #[test]
+    fn research_denial_replay_matches_machine_after_publication_revocation() {
+        let clock = FixedClock::at(OBSERVED_AT);
+        let mut machine = through_published(&clock);
+        admit(&mut machine, OperationScope::ResearchUse, &clock);
+        machine
+            .revoke_publication(&clock, authority())
+            .expect("publication is withdrawn");
+        let error = research(&mut machine, &clock)
+            .expect_err("research is denied after publication withdrawal");
+        assert_eq!(
+            error.category(),
+            DenialCategory::RightsRevoked,
+            "withdrawal revokes research use"
+        );
+        assert!(
+            machine.scope_denied(OperationScope::ResearchUse),
+            "the machine revoked the research scope"
+        );
+        assert_replay_equals(&machine);
+        let verified = verify_audit_log(machine.log(), None, authority())
+            .expect("the denied log is authenticated");
+        assert_eq!(
+            verified.final_state(),
+            ConnectorState::Revoked,
+            "final phase"
+        );
+    }
+
+    #[test]
+    fn every_revoking_denial_category_replays_identically() {
+        let clock = FixedClock::at(OBSERVED_AT);
+        let mut via_revoke = through_phase(ConnectorState::Capture, &clock);
+        via_revoke
+            .revoke(OperationScope::DecodeTransform, &clock, authority())
+            .expect("revocation records RightsNotAdmitted");
+        assert_replay_equals(&via_revoke);
+
+        let mut via_rights_state = through_phase(ConnectorState::Capture, &clock);
+        deny(&mut via_rights_state, OperationScope::DecodeTransform);
+        let scope = OperationScope::DecodeTransform;
+        via_rights_state
+            .advance(
+                ConnectorState::Decode,
+                &issue_for(scope, OperationId::DecodeEvents, &clock),
+                &subject(),
+                &clock,
+                authority(),
+                &AtomicIdempotency::new(),
+            )
+            .expect_err("a revoked scope denies the operation");
+        assert_replay_equals(&via_rights_state);
+
+        let mut via_evidence = through_phase(ConnectorState::Capture, &clock);
+        let mut bad_evidence = valid_evidence(scope);
+        bad_evidence.evidence_digest = "z".repeat(64);
+        via_evidence
+            .preflight(
+                Some(&bad_evidence),
+                &request(scope),
+                &clock,
+                authority(),
+                &TestEvidenceVerifier,
+            )
+            .expect_err("invalid evidence is denied");
+        assert_replay_equals(&via_evidence);
+
+        for category in [
+            DenialCategory::RightsNotAdmitted,
+            DenialCategory::RightsRevoked,
+            DenialCategory::EvidenceInvalid,
+        ] {
+            assert!(
+                category.revokes_scope(),
+                "the case exercises a revoking category"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_tail_blocks_operations_until_reconciled() {
+        let clock = FixedClock::at(OBSERVED_AT);
+        let mut machine = through_subscribe(&clock);
+        machine
+            .emergency_deny(OperationScope::ProviderConnection, "signer unavailable")
+            .expect("emergency denial does not need a signer");
+        let before = machine.log().len();
+        let state = machine.state();
+        let error = machine
+            .preflight(
+                Some(&valid_evidence(OperationScope::LocalCapture)),
+                &request(OperationScope::LocalCapture),
+                &clock,
+                authority(),
+                &TestEvidenceVerifier,
+            )
+            .expect_err("preflight is blocked by a pending tail");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        let lease = issue_for(
+            OperationScope::LocalCapture,
+            OperationId::CaptureRawBytes,
+            &clock,
+        );
+        let error = machine
+            .advance(
+                ConnectorState::Capture,
+                &lease,
+                &subject(),
+                &clock,
+                authority(),
+                &AtomicIdempotency::new(),
+            )
+            .expect_err("advance is blocked by a pending tail");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        let error = machine
+            .close(&clock, authority())
+            .expect_err("cleanup is blocked by a pending tail");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        let error = machine
+            .emergency_deny(OperationScope::Retention, "still unavailable")
+            .expect_err("a second pending record cannot be appended");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        assert_eq!(machine.log().len(), before, "no record was appended");
+        assert_eq!(machine.state(), state, "no phase changed");
+        let error = verify_audit_log(machine.log(), None, authority())
+            .expect_err("an unreconciled pending tail has no authenticated identity");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        machine
+            .reconcile_pending(&clock, authority())
+            .expect("reconciliation appends an authenticated record");
+        verify_audit_log(machine.log(), None, authority()).expect("the reconciled chain verifies");
+        assert_replay_equals(&machine);
+    }
+
+    #[test]
+    fn reconciliation_preserves_a_chain_with_later_authenticated_records() {
+        let clock = FixedClock::at(OBSERVED_AT);
+        let mut machine = through_subscribe(&clock);
+        machine
+            .emergency_deny(OperationScope::ProviderConnection, "signer unavailable")
+            .expect("emergency denial is recorded");
+        let sequence = machine.log().len() + 1;
+        let mut later = machine.log().last().expect("a pending record").clone();
+        later.sequence = u64::try_from(sequence).expect("a small log");
+        later.decision_id = format!("{}:{sequence}", session().as_str());
+        later.previous_record_mac = PENDING_AUTHENTICATION_MAC.to_owned();
+        later.observed_at_utc_ns = OBSERVED_AT;
+        later.authentication_state = AuthenticationState::Authenticated;
+        later.authority_key_id = authority().audit_key_id();
+        let payload = audit_payload_v2(&later);
+        let mut key_id = authority().audit_key_id();
+        later.record_mac = authority()
+            .audit_sign(&payload, &mut key_id)
+            .expect("a signed later record");
+        machine.log.push(later);
+        let error = verify_audit_log(machine.log(), None, authority())
+            .expect_err("the pending record is still unreconciled");
+        assert_eq!(
+            error.reason,
+            LifecycleReason::IdentityUnbound,
+            "fail closed"
+        );
+        machine
+            .reconcile_pending(&clock, authority())
+            .expect("reconciliation appends after the later record");
+        verify_audit_log(machine.log(), None, authority())
+            .expect("the append-only reconciled chain verifies");
+        assert_replay_equals(&machine);
+    }
+
     #[test]
     fn state_replay_alone_is_not_an_authority_result() {
         let clock = FixedClock::at(OBSERVED_AT);
@@ -5669,6 +6095,6 @@ mod tests {
         assert!(
             verify_audit_log(machine.log(), None, &unconfigured).is_err(),
             "state replay never proves authority"
-        );
+        ); // assertion-context-0-4291
     }
 }
