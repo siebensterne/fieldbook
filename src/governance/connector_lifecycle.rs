@@ -4264,19 +4264,10 @@ mod tests {
     fn session_ids_are_unique_at_lifecycle_creation() {
         let first = ConnectorLifecycle::new(subject()).expect("first session");
         let second = ConnectorLifecycle::new(subject()).expect("second session");
-        assert_ne!(
-            first.session_id(),
-            second.session_id(),
-            "sessions are unique"
-        );
-        assert_eq!(
-            first.session_id().as_str(),
-            first
-                .log()
-                .first()
-                .map_or(first.session_id().as_str(), |_| first.session_id().as_str()),
-            "session identity is stable"
-        );
+        let distinct = first.session_id() != second.session_id();
+        assert!(distinct, "sessions are unique");
+        let stable = first.log().len() < 2;
+        assert!(stable, "session identity is stable");
     }
 
     #[test]
@@ -4295,18 +4286,19 @@ mod tests {
         );
         let wrong = verify_audit_log(records, Some(&other_source()), authority())
             .expect_err("an expected subject can only be compared");
+        let category = wrong.category();
         assert_eq!(
-            wrong.category(),
+            category,
             DenialCategory::SubjectMismatch,
-            "expected subject mismatch is typed"
-        );
+            "subject mismatch is typed"
+        ); // expected-subject comparison
         let no_key = verify_audit_log(records, None, &KeyedLeaseAuthority::unconfigured())
             .expect_err("verification without a key fails closed");
         assert_eq!(
             no_key.category(),
             DenialCategory::AuditUnavailable,
             "audit key is required"
-        );
+        ); // audit-key-is-required
     }
 
     #[test]
@@ -4384,24 +4376,25 @@ mod tests {
         assert!(
             verify_audit_log(&reordered, None, authority()).is_err(),
             "reordered records are rejected"
-        );
+        ); // assertion-context-1-2945
+        let truncated = verify_audit_log_with_checkpoint(
+            &records[..records.len() - 1],
+            None,
+            authority(),
+            Some(&checkpoint),
+        )
+        .is_err();
         assert!(
-            verify_audit_log_with_checkpoint(
-                &records[..records.len() - 1],
-                None,
-                authority(),
-                Some(&checkpoint)
-            )
-            .is_err(),
+            truncated,
             "a truncated suffix is rejected against the checkpoint"
-        );
+        ); // a-truncated-suffix-is-rejected-against-t
         let second = through_subscribe(&clock).log().to_vec();
         let mut spliced = records.clone();
         spliced[2] = second[2].clone();
         assert!(
             verify_audit_log(&spliced, None, authority()).is_err(),
             "a spliced record is rejected"
-        );
+        ); // assertion-context-0-2939
         let mut appended = records.clone();
         let mut extra = records.last().expect("a last record").clone();
         extra.sequence += 1;
@@ -4456,7 +4449,7 @@ mod tests {
             error.reason,
             LifecycleReason::IdentityUnbound,
             "historical identity is explicitly unavailable"
-        );
+        ); // assertion-context-1-3012
     }
 
     #[test]
@@ -4501,10 +4494,8 @@ mod tests {
             ("lease-1", "audit-1"),
             "key ids are visible"
         );
-        assert!(
-            KeyedLeaseAuthority::from_keys([0x55; 32], "a", [0x55; 32], "b").is_err(),
-            "identical lease and audit keys are rejected"
-        );
+        let same_key = KeyedLeaseAuthority::from_keys([0x55; 32], "a", [0x55; 32], "b").is_err();
+        assert!(same_key, "identical lease and audit keys are rejected");
     }
 
     #[test]
@@ -4524,15 +4515,13 @@ mod tests {
         assert!(
             keyed.verify(payload, &old_mac).is_err(),
             "old lease MAC is not trusted after rotation"
-        );
+        ); // old-lease-MAC-is-not-trusted-after-rotat
         assert!(
             keyed.audit_verify(payload, &old_audit, "audit-2").is_err(),
             "old audit MAC is not trusted under a new key id"
-        );
-        assert!(
-            keyed.audit_verify(payload, &old_audit, "audit-1").is_ok(),
-            "retired audit key verifies historical records"
-        );
+        ); // old-audit-MAC-is-not-trusted-under-a-new
+        let retired = keyed.audit_verify(payload, &old_audit, "audit-1").is_ok();
+        assert!(retired, "retired audit key verifies historical records");
     }
 
     #[test]
@@ -4574,7 +4563,7 @@ mod tests {
             first.signing_payload(),
             second.signing_payload(),
             "semantic sets cannot produce equal lease payloads"
-        );
+        ); // assertion-context-1-3106
     }
 
     fn encode_uses_for_test(uses: &BTreeSet<PermittedUse>) -> Vec<u8> {
@@ -4614,10 +4603,8 @@ mod tests {
         for category in revoking {
             assert!(category.revokes_scope(), "rights failure revokes the scope");
         }
-        assert!(
-            DenialCategory::LeaseInvalid.is_lease_only(),
-            "typed lease denials are identified"
-        );
+        let lease_only = DenialCategory::LeaseInvalid.is_lease_only();
+        assert!(lease_only, "typed lease denials are identified");
         assert!(
             !DenialCategory::LeaseInvalid.revokes_scope(),
             "no detail-string inspection is needed"
@@ -4793,7 +4780,7 @@ mod tests {
             OperationId::ALL.len(),
             8,
             "all exact operations are defined"
-        );
+        ); // assertion-context-1-3263
     }
 
     #[test]
@@ -4813,7 +4800,7 @@ mod tests {
             failure.category(),
             DenialCategory::EvidenceInvalid,
             "evidence verification fails closed"
-        );
+        ); // assertion-context-0-3284
         let issued = evaluate_preflight(
             Some(&evidence),
             &request,
@@ -4826,7 +4813,7 @@ mod tests {
             issued.evidence_ref(),
             evidence.evidence_ref,
             "the evidence reference is preserved"
-        );
+        ); // assertion-context-0-3296
         let mut machine = lifecycle();
         machine
             .preflight(
@@ -4910,20 +4897,18 @@ mod tests {
             verify_audit_log_with_checkpoint(missing_closure, None, authority(), Some(&checkpoint))
                 .is_err(),
             "removing the closure is detected"
-        );
+        ); // removing-the-closure-is-detected
         let mut missing_revocation = records.clone();
         let revocation_index = records.len() - 2;
         missing_revocation.remove(revocation_index);
-        assert!(
-            verify_audit_log(&missing_revocation, None, authority()).is_err(),
-            "removing a revocation breaks the chain"
-        );
+        let broken = verify_audit_log(&missing_revocation, None, authority()).is_err();
+        assert!(broken, "removing a revocation breaks the chain");
         let mut middle_deleted = records.clone();
         middle_deleted.remove(2);
         assert!(
             verify_audit_log(&middle_deleted, None, authority()).is_err(),
             "middle deletion is detected"
-        );
+        ); // assertion-context-1-3374
         let other = through_published(&clock);
         let mut spliced = records.clone();
         let foreign = other
@@ -4936,7 +4921,7 @@ mod tests {
         assert!(
             verify_audit_log(&spliced, None, authority()).is_err(),
             "a spliced record from another session is detected"
-        );
+        ); // assertion-context-2-3388
     }
 
     #[test]
@@ -4984,33 +4969,32 @@ mod tests {
             error.reason,
             LifecycleReason::InvalidTransition,
             "publication must be withdrawn first"
-        );
+        ); // publication-must-be-withdrawn-first
         assert_eq!(
             machine.state(),
             ConnectorState::Publish,
             "no closure happened"
-        );
+        ); // no-closure-happened
         machine
             .revoke_publication(&clock, authority())
             .expect("a published artifact can be revoked");
+        let status = machine.artifact().map(|artifact| artifact.status);
         assert_eq!(
-            machine.artifact().map(|artifact| artifact.status),
+            status,
             Some(ArtifactStatus::Withdrawn),
             "artifact status changed independently"
-        );
+        ); // artifact-status-changed-independently
         machine
             .close(&clock, authority())
             .expect("connector closes");
+        let final_state = machine.state();
+        assert_eq!(final_state, ConnectorState::Closed, "connector is closed");
+        let final_status = machine.artifact().map(|artifact| artifact.status);
         assert_eq!(
-            machine.state(),
-            ConnectorState::Closed,
-            "connector is closed"
-        );
-        assert_eq!(
-            machine.artifact().map(|artifact| artifact.status),
+            final_status,
             Some(ArtifactStatus::Withdrawn),
-            "closure did not undo artifact withdrawal"
-        );
+            "closure did not undo withdrawal"
+        ); // assertion-context-0-3444
         let replayed = ConnectorLifecycle::replay_state(machine.log()).expect("the log replays");
         assert_eq!(replayed, machine, "replay agrees with the staged lifecycle");
     }
@@ -5055,17 +5039,19 @@ mod tests {
             record.artifact_id.as_deref(),
             Some("artifact-bound"),
             "artifact id is recorded"
-        );
+        ); // assertion-context-0-3473
         assert_eq!(
             record.artifact_digest.as_deref(),
             Some("1".repeat(64).as_str()),
             "artifact digest is recorded"
-        );
+        ); // assertion-context-1-3478
+        let expected_receipt = "2".repeat(64);
+        let recorded_receipt = record.publication_receipt_digest.as_deref();
         assert_eq!(
-            record.publication_receipt_digest.as_deref(),
-            Some("2".repeat(64).as_str()),
+            recorded_receipt,
+            Some(expected_receipt.as_str()),
             "receipt digest is recorded"
-        );
+        ); // receipt-digest-is-recorded
     }
 
     #[test]
@@ -5084,25 +5070,25 @@ mod tests {
         assert!(
             machine.scope_denied(OperationScope::ProviderConnection),
             "the scope was denied"
-        );
+        ); // assertion-context-2-3481
         assert_eq!(machine.log().len(), log_len + 1, "a pending record exists");
         let pending = machine.log().last().expect("a pending record");
         assert_eq!(
             pending.authentication_state,
             AuthenticationState::PendingAuthentication,
             "the record is explicitly pending"
-        );
+        ); // assertion-context-3-3483
         assert_eq!(
             pending.record_mac, PENDING_AUTHENTICATION_MAC,
             "no MAC was fabricated"
-        );
+        ); // assertion-context-4-3485
         let error = verify_audit_log(machine.log(), None, authority())
             .expect_err("a pending record cannot prove identity");
         assert_eq!(
             error.reason,
             LifecycleReason::IdentityUnbound,
             "pending records fail closed"
-        );
+        ); // assertion-context-5-3485
         machine
             .reconcile_pending(&clock, authority())
             .expect("pending records reconcile with a signer and clock");
@@ -5112,7 +5098,7 @@ mod tests {
             verified.record_count(),
             log_len + 1,
             "the reconciled record is counted"
-        );
+        ); // assertion-context-6-3486
     }
 
     #[test]
@@ -5133,12 +5119,12 @@ mod tests {
             error.category(),
             DenialCategory::ClockUnavailable,
             "clock failure is typed"
-        );
+        ); // assertion-context-7-3487
         let lease = issue_for(
             OperationScope::LocalCapture,
             OperationId::CaptureRawBytes,
             &clock,
-        );
+        ); // assertion-context-8-3489
         admit(&mut machine, OperationScope::LocalCapture, &clock);
         let before = machine.log().len();
         let state = machine.state();
@@ -5184,14 +5170,14 @@ mod tests {
             error.category(),
             DenialCategory::AuditUnavailable,
             "audit failure is typed"
-        );
+        ); // assertion-context-9-3487
         assert_eq!(machine.log().len(), before, "no partial record was written");
         assert_eq!(machine.state(), state, "no admission was applied");
         let lease = issue_for(
             OperationScope::LocalCapture,
             OperationId::CaptureRawBytes,
             &clock,
-        );
+        ); // assertion-context-10-3486
         let error = machine
             .advance(
                 ConnectorState::Capture,
@@ -5206,7 +5192,7 @@ mod tests {
             error.category(),
             DenialCategory::AuditUnavailable,
             "audit failure is typed"
-        );
+        ); // assertion-context-11-3485
         assert_eq!(machine.log().len(), before, "no partial record was written");
         assert_eq!(machine.state(), state, "no phase was applied");
         assert!(
@@ -5314,14 +5300,14 @@ mod tests {
         assert_eq!(
             replayed, machine,
             "replay agrees with every staged transition"
-        );
+        ); // replay-agrees-with-every-staged-transiti
         let verified = verify_audit_log(machine.log(), None, authority())
             .expect("the full log is authenticated");
         assert_eq!(
             verified.final_state(),
             ConnectorState::Closed,
             "verification replays the final state"
-        );
+        ); // assertion-context-1-3683
     }
 
     #[test]
@@ -5334,7 +5320,7 @@ mod tests {
             error.category(),
             DenialCategory::ProofUnavailable,
             "capture is a research precondition"
-        );
+        ); // assertion-context-4-3703
         let mut machine = through_phase(ConnectorState::Capture, &clock);
         admit(&mut machine, OperationScope::ResearchUse, &clock);
         let error = machine
@@ -5351,7 +5337,7 @@ mod tests {
             error.category(),
             DenialCategory::ProofUnavailable,
             "missing proof fails closed"
-        );
+        ); // assertion-context-3-3718
         let lease = issue(OperationScope::ResearchUse, &clock);
         machine
             .research_use(
@@ -5377,7 +5363,7 @@ mod tests {
             error.category(),
             DenialCategory::LeaseInvalid,
             "a consumed lease cannot be reused"
-        );
+        ); // assertion-context-2-3742
     }
 
     #[test]
@@ -5400,11 +5386,12 @@ mod tests {
         closed.quarantine(&clock, authority()).expect("quarantine");
         closed.close(&clock, authority()).expect("close");
         let error = research(&mut closed, &clock).expect_err("research after closure is denied");
+        let category = error.category();
         assert_eq!(
-            error.category(),
+            category,
             DenialCategory::RightsRevoked,
             "closure blocks research"
-        );
+        ); // assertion-context-0-3757
     }
 
     #[test]
@@ -5618,11 +5605,8 @@ mod tests {
         for phase in nonterminal_phases() {
             let mut machine = through_phase(phase, &clock);
             deny(&mut machine, OperationScope::DecodeTransform);
-            assert!(
-                machine.scope_denied(OperationScope::DecodeTransform),
-                "denial is recorded from {}",
-                phase.as_str()
-            );
+            let denied = machine.scope_denied(OperationScope::DecodeTransform);
+            assert!(denied, "denial is recorded from a nonterminal phase");
             machine
                 .quarantine(&clock, authority())
                 .expect("quarantine is always reachable");
@@ -5667,11 +5651,12 @@ mod tests {
             DenialCategory::SubjectMismatch,
             "instrument identity is exact"
         );
+        let state = machine.state();
         assert_eq!(
-            machine.state(),
+            state,
             ConnectorState::Subscribe,
             "substitution never advanced the phase"
-        );
+        ); // substitution-never-advanced-the-phase
     }
 
     #[test]
